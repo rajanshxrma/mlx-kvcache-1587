@@ -37,8 +37,9 @@ reproduces the *resize-event timing* at that boundary exactly (0/0/1 expand even
 confirmed by instrumentation) but not the reported sign of the small peak-memory delta there. That effect
 is roughly two orders of magnitude smaller than the 8k-context result this investigation is actually about,
 is sensitive to exact evaluation-timing choices in a prefill loop that has to reimplement `generate_step()`
-(see below for why), and the original measurement script no longer exists to diff against. Flagged here for
-transparency; none of the conclusions above depend on it.
+(see below for why), and the original measurement script no longer exists to diff against. Status:
+**original-harness-only, unreproduced, immaterial to the verdict** -- flagged here for transparency; none
+of the conclusions above depend on it.
 
 ## What this measures
 
