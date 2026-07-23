@@ -186,7 +186,8 @@ for fp16), not a Python loop fighting MLX's lazy evaluator. Raw cells: `raw/bloc
 ## How to run
 
 Requires a Python environment with `mlx` and `mlx-lm` installed (this was built and run against `mlx`
-0.32.0 / `mlx-lm` 0.31.3 on the `main` branch), and enough free memory to load
+0.32.0 / `mlx-lm` 0.31.3, regular pip installs from PyPI -- not an editable/local-clone install, so the
+exact upstream commit this ran against isn't pinned beyond the 0.31.3 release), and enough free memory to load
 `mlx-community/Llama-3.2-3B-Instruct-4bit` and hold an ~8k-token KV cache (a few GB).
 
 Full Phase A sweep (sequential, checkpoint-resumable -- safe to kill and rerun):
@@ -258,7 +259,7 @@ python3 blockwise_worker.py --cache-type quantized --context 8192 --phase prefil
 ## Environment this was run on
 
 - Model: `mlx-community/Llama-3.2-3B-Instruct-4bit`
-- `mlx` 0.32.0, `mlx-lm` 0.31.3 (editable install against a local `ml-explore/mlx-lm` clone at `main`)
+- `mlx` 0.32.0, `mlx-lm` 0.31.3 (regular `pip install` from PyPI, not an editable/local-clone install)
 - Hardware: Apple M1, 16GB unified memory (MacBook Pro, `MacBookPro17,1`). Absolute peak-memory numbers are
   hardware/OS/driver dependent to some degree, but the *relative* comparison between `fp16` and `quantized`,
   and the scaling behavior with chunk size and context length, is the point of this benchmark and should
