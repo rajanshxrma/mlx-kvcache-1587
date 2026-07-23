@@ -1,0 +1,13 @@
+=== correctness check: blockwise vs reference quantized attention ===
+mask_kind         n_repeats      max_abs      max_rel   pass
+------------------------------------------------------------
+causal                    1     0.000001     0.000333     OK
+causal                    3     0.000000     0.002497     OK
+none                      1     0.000000     0.005140     OK
+none                      3     0.000000     0.000553     OK
+bool_array                1     0.000001     0.000333     OK
+bool_array                3     0.000000     0.002497     OK
+additive_array            1     0.000001     0.000333     OK
+additive_array            3     0.000000     0.002497     OK
+
+ALL PASSED

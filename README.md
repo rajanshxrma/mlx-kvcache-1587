@@ -115,7 +115,7 @@ The predicted size of the dominant transient (one layer's unfused attention-scor
 `n_kv_heads × n_repeats × L_chunk × context × 4 bytes`, for `mlx-community/Llama-3.2-3B-Instruct-4bit`'s
 8 KV heads / 3 repeats / head_dim 128) at chunk 2048 vs 512, context 8192:
 
-- chunk 2048: 8 × 3 × 2048 × 8192 × 4 bytes ≈ 1.611 GB; chunk 512 ≈ 0.402 GB → predicted delta **1.209 GB**
+- chunk 2048: 8 × 3 × 2048 × 8192 × 4 bytes ≈ 1.611 GB; chunk 512 ≈ 0.403 GB → predicted delta **1.208 GB**
 - measured delta (2048 − 512): 4.288 − 3.072 = **1.216 GB**
 
 Predicted vs measured agree to within 1%. Full table: `results_chunksize_sweep.json`, raw cells in
@@ -134,8 +134,9 @@ never materialized at once.
 **Correctness:** verified tensor-for-tensor against the *existing* `quantized_scaled_dot_product_attention`
 (not against unquantized attention — some divergence from true attention is expected from quantization
 itself and isn't what's being tested) across causal-string, no-mask, boolean-array, and additive-array mask
-forms, and both non-GQA and GQA (`n_repeats=3`) head configurations. Max absolute difference ~1e-6, well
-inside float32 tolerance.
+forms, and both non-GQA and GQA (`n_repeats=3`) head configurations. Max absolute difference ≤1e-6 across
+all 8 cases, well inside float32 tolerance -- full output in `correctness_check_output.txt`, reproducible via
+`python3 blockwise_quant_attn_prototype.py`.
 
 **Memory, at context=8192** (baseline: unfused quantized 4.288 GB, fp16 3.284 GB):
 
