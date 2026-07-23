@@ -2,12 +2,16 @@
 
 Full benchmark harness, raw data, and a correctness-verified prototype for the investigation on
 [ml-explore/mlx-lm issue #1587](https://github.com/ml-explore/mlx-lm/issues/1587)
-("QuantizedKVCache shows higher peak memory than fp16 KVCache"), run on Apple Silicon (M4 Max).
+("QuantizedKVCache shows higher peak memory than fp16 KVCache"), run on Apple Silicon (M1, 16GB).
 
 ## Summary of findings
 
-1. **The inversion is real and reproduces** across contexts and hardware (this repo's M4 Max data closely
-   matches the issue's original M4 Max numbers and a maintainer's independent M5 run).
+1. **The inversion is real and reproduces** across contexts and hardware. This repo's data was collected on
+   a base Apple M1 MacBook Pro (16GB unified memory) -- notably smaller/older than the original issue's M4
+   Max/128GB report or the maintainer's M5 Max run -- and the same inversion, at closely matching magnitude,
+   shows up there too. That three very different Apple Silicon generations (M1/M4 Max/M5 Max) and memory
+   sizes (16GB-128GB) all reproduce it is a stronger corroboration than any single rig, and rules out a
+   machine-specific explanation.
 2. **It is not caused by `QuantizedKVCache`'s cache-growth/resize policy.** Forcing zero cache resizes
    during prefill (the "presize" experiment) closes only ~1.5% of the inversion on this machine (~3.8% on
    an independent M5 rig) — nowhere near enough to explain it.
@@ -255,9 +259,10 @@ python3 blockwise_worker.py --cache-type quantized --context 8192 --phase prefil
 
 - Model: `mlx-community/Llama-3.2-3B-Instruct-4bit`
 - `mlx` 0.32.0, `mlx-lm` 0.31.3 (editable install against a local `ml-explore/mlx-lm` clone at `main`)
-- Hardware: Apple M4 Max, 128GB unified memory. Absolute peak-memory numbers are hardware/OS/driver
-  dependent to some degree, but the *relative* comparison between `fp16` and `quantized`, and the scaling
-  behavior with chunk size and context length, is the point of this benchmark and should reproduce on any
+- Hardware: Apple M1, 16GB unified memory (MacBook Pro, `MacBookPro17,1`). Absolute peak-memory numbers are
+  hardware/OS/driver dependent to some degree, but the *relative* comparison between `fp16` and `quantized`,
+  and the scaling behavior with chunk size and context length, is the point of this benchmark and should
+  reproduce on any
   Apple Silicon Mac with enough memory to load the model and hold an 8k-token KV cache.
 
 ## Provenance
