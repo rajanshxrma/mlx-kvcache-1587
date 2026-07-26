@@ -31,6 +31,10 @@ Full benchmark harness, raw data, and a correctness-verified prototype for the i
    `mx.fast.scaled_dot_product_attention`), not a Python-level patch to `mlx-lm`. The blockwise prototype in
    this repo is a proof-of-mechanism and a correctness reference, not a proposed merge.
 
+**Security scope:** current evidence is limited to same-process numerical correctness/test determinism and
+peak-memory behavior. There is no evidence of cross-process disclosure, arbitrary code execution, sandbox
+escape, or any other cybersecurity boundary failure. This is not a cybersecurity vulnerability report.
+
 One known, flagged discrepancy: the original issue thread reported a memory-inversion sign flip exactly at
 context=257 tokens (a cache-resize boundary effect at small scale). This repo's from-scratch harness
 reproduces the *resize-event timing* at that boundary exactly (0/0/1 expand events at context 255/256/257,
@@ -140,8 +144,9 @@ never materialized at once.
 (not against unquantized attention — some divergence from true attention is expected from quantization
 itself and isn't what's being tested) across causal-string, no-mask, boolean-array, and additive-array mask
 forms, and both non-GQA and GQA (`n_repeats=3`) head configurations. Max absolute difference ≤1e-6 across
-all 8 cases, well inside float32 tolerance -- full output in `correctness_check_output.txt`, reproducible via
-`python3 blockwise_quant_attn_prototype.py`.
+all 8 published cases, well inside float32 tolerance. Full output is in
+`correctness_check_output.txt`, reproducible via `python3 blockwise_quant_attn_prototype.py`. The regression
+suite additionally covers fully masked boolean rows, 4-bit and 8-bit caches, and non-divisible tail blocks.
 
 **Memory, at context=8192** (baseline: unfused quantized 4.288 GB, fp16 3.284 GB):
 
@@ -216,6 +221,15 @@ python3 driver.py --dry-run
 python3 worker.py --cache-type quantized --context 8192 --phase decode --out raw/quantized_ctx8192_decode.json
 ```
 
+Cached cells are reused only when their scientific identity matches the requested cache type, context,
+phase, model, prompt length, prefill chunk size, and presize mode. A mismatched receipt is reported and
+left untouched rather than silently skipped or overwritten. For another model or environment, isolate its
+receipts and merged results with `--run-dir`:
+
+```bash
+python3 driver.py --model another/model --run-dir runs/another-model
+```
+
 Chunk-size sweep:
 
 ```bash
@@ -226,8 +240,11 @@ Blockwise prototype correctness check + memory measurement:
 
 ```bash
 python3 blockwise_quant_attn_prototype.py   # correctness check
-python3 blockwise_worker.py --cache-type quantized --context 8192 --phase prefill \
+python3 blockwise_worker.py --context 8192 --blockwise \
   --kv-block-size 256 --force-eval-per-block --out raw/blockwise_patched_ctx8192_block256_evalpb.json
+
+# Fast receipt/parser checks plus the extended blockwise parity matrix
+python3 -m unittest discover -s tests
 ```
 
 ## JSON schema (per-cell, Phase A/B)

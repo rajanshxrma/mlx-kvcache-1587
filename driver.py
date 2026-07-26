@@ -9,11 +9,14 @@ Usage:
     python3 driver.py
     python3 driver.py --dry-run
     python3 driver.py --context 255 256 --phase prefill
+    python3 driver.py --model another/model --run-dir runs/another-model
 
 Checkpoint-resumable: before running a cell, the driver checks whether its
-output JSON already exists and is valid (parses as JSON and has a
-"peak_gb" key); if so, the cell is skipped. Killing and rerunning the
-driver picks up exactly where it left off -- no flags needed.
+output JSON exists, is internally consistent, and matches the requested
+scientific cell identity. Matching cells are skipped. Conflicting receipts
+are never silently reused or overwritten; use --run-dir to isolate another
+model/environment. Killing and rerunning the driver picks up exactly where
+it left off -- no flags needed.
 
 Cells run strictly sequentially (never in parallel): this is a memory
 benchmark, and concurrent subprocesses would contaminate each other's
@@ -38,21 +41,29 @@ Phase A's raw/*.json and results_phaseA.json are never touched by --phase-b.
 """
 
 import argparse
-import json
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+from harness_utils import (
+    load_valid_receipt,
+    positive_int,
+    receipt_validation_error,
+    write_json_atomic,
+)
+
 HERE = Path(__file__).resolve().parent
-RAW_DIR = HERE / "raw"
-COMBINED_OUT = HERE / "results_phaseA.json"
-PHASEB_OUT = HERE / "results_phaseB.json"
 
 VENV_PYTHON = os.environ.get("MLX_KVCACHE_PYTHON", sys.executable)
 WORKER = HERE / "worker.py"
 
+DEFAULT_MODEL = "mlx-community/Llama-3.2-3B-Instruct-4bit"
+PREFILL_STEP_SIZE = 2048
+DECODE_STEPS = 30
+KV_GROUP_SIZE = 64
+KV_BITS = 8
 CACHE_TYPES = ["fp16", "quantized"]
 CONTEXTS = [255, 256, 257, 8191, 8192, 8193]
 PHASES = ["prefill", "decode"]
@@ -61,36 +72,63 @@ PHASES = ["prefill", "decode"]
 PHASE_B_CONTEXTS = [8191, 8192, 8193]
 
 
-def cell_path(cache_type: str, context: int, phase: str, presize: bool = False) -> Path:
+def cell_path(
+    raw_dir: Path,
+    cache_type: str,
+    context: int,
+    phase: str,
+    presize: bool = False,
+) -> Path:
     suffix = "_presized" if presize else ""
-    return RAW_DIR / f"{cache_type}_ctx{context}_{phase}{suffix}.json"
+    return raw_dir / f"{cache_type}_ctx{context}_{phase}{suffix}.json"
 
 
-def is_valid_result(path: Path) -> bool:
-    if not path.exists():
-        return False
-    try:
-        with open(path) as f:
-            data = json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return False
-    return isinstance(data, dict) and "peak_gb" in data and data["peak_gb"] is not None
+def expected_cell(
+    cache_type: str,
+    context: int,
+    phase: str,
+    presize: bool,
+    model: str,
+) -> dict:
+    return {
+        "cache_type": cache_type,
+        "context": context,
+        "phase": phase,
+        "model": model,
+        "prefill_step_size": PREFILL_STEP_SIZE,
+        "prompt_token_count": context,
+        "presize": bool(presize and cache_type == "quantized"),
+        "kv_group_size": KV_GROUP_SIZE if cache_type == "quantized" else None,
+        "kv_bits": KV_BITS if cache_type == "quantized" else None,
+        "decode_steps": DECODE_STEPS if phase == "decode" else None,
+        "issue": "ml-explore/mlx-lm#1587",
+    }
 
 
 def run_cell(
-    cache_type: str, context: int, phase: str, model: str, presize: bool = False
+    raw_dir: Path,
+    cache_type: str,
+    context: int,
+    phase: str,
+    model: str,
+    presize: bool = False,
 ) -> bool:
-    out_path = cell_path(cache_type, context, phase, presize=presize)
-    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = cell_path(raw_dir, cache_type, context, phase, presize=presize)
+    raw_dir.mkdir(parents=True, exist_ok=True)
 
     cmd = [
         VENV_PYTHON,
         str(WORKER),
-        "--cache-type", cache_type,
-        "--context", str(context),
-        "--phase", phase,
-        "--out", str(out_path),
-        "--model", model,
+        "--cache-type",
+        cache_type,
+        "--context",
+        str(context),
+        "--phase",
+        phase,
+        "--out",
+        str(out_path),
+        "--model",
+        model,
     ]
     if presize:
         cmd.append("--presize")
@@ -111,16 +149,17 @@ def run_cell(
                 print(f"           stderr: {line}", flush=True)
         return False
 
-    if not is_valid_result(out_path):
+    expected = expected_cell(cache_type, context, phase, presize, model)
+    validation_error = receipt_validation_error(out_path, expected)
+    if validation_error is not None:
         print(
-            f"[driver] FAIL  {label} ({elapsed:.1f}s) -- exit 0 but no valid output "
-            f"JSON at {out_path}",
+            f"[driver] FAIL  {label} ({elapsed:.1f}s) -- worker receipt invalid: "
+            f"{validation_error} ({out_path})",
             flush=True,
         )
         return False
 
-    with open(out_path) as f:
-        data = json.load(f)
+    data = load_valid_receipt(out_path, expected)
     resize_note = (
         f"  resize_events={data['resize_events']}"
         if data.get("resize_events") is not None
@@ -134,18 +173,17 @@ def run_cell(
     return True
 
 
-def merge_results():
+def merge_results(raw_dir: Path, combined_out: Path, model: str):
     combined = []
     for cache_type in CACHE_TYPES:
         for context in CONTEXTS:
             for phase in PHASES:
-                path = cell_path(cache_type, context, phase)
-                if is_valid_result(path):
-                    with open(path) as f:
-                        combined.append(json.load(f))
-    with open(COMBINED_OUT, "w") as f:
-        json.dump(combined, f, indent=2)
-        f.write("\n")
+                path = cell_path(raw_dir, cache_type, context, phase)
+                expected = expected_cell(cache_type, context, phase, False, model)
+                data = load_valid_receipt(path, expected)
+                if data is not None:
+                    combined.append(data)
+    write_json_atomic(combined_out, combined)
     return combined
 
 
@@ -161,7 +199,9 @@ def print_table(combined):
 
     for phase in PHASES:
         print(f"\n=== {phase.upper()} ===")
-        header = f"{'context':>8}  {'fp16 GB':>9}  {'q8 GB':>9}  {'delta (q8-fp16)':>16}"
+        header = (
+            f"{'context':>8}  {'fp16 GB':>9}  {'q8 GB':>9}  {'delta (q8-fp16)':>16}"
+        )
         print(header)
         print("-" * len(header))
         for context in CONTEXTS:
@@ -172,9 +212,7 @@ def print_table(combined):
                 delta_str = f"{delta:+.3f}"
             else:
                 delta_str = "  n/a"
-            print(
-                f"{context:>8}  {fmt(fp16_gb):>9}  {fmt(q8_gb):>9}  {delta_str:>16}"
-            )
+            print(f"{context:>8}  {fmt(fp16_gb):>9}  {fmt(q8_gb):>9}  {delta_str:>16}")
 
 
 def phase_b_cells():
@@ -198,16 +236,15 @@ def phase_b_cells():
     return cells
 
 
-def merge_phase_b_results():
+def merge_phase_b_results(raw_dir: Path, phase_b_out: Path, model: str):
     combined = []
     for cache_type, context, phase, presize in phase_b_cells():
-        path = cell_path(cache_type, context, phase, presize=presize)
-        if is_valid_result(path):
-            with open(path) as f:
-                combined.append(json.load(f))
-    with open(PHASEB_OUT, "w") as f:
-        json.dump(combined, f, indent=2)
-        f.write("\n")
+        path = cell_path(raw_dir, cache_type, context, phase, presize=presize)
+        expected = expected_cell(cache_type, context, phase, presize, model)
+        data = load_valid_receipt(path, expected)
+        if data is not None:
+            combined.append(data)
+    write_json_atomic(phase_b_out, combined)
     return combined
 
 
@@ -218,7 +255,9 @@ def print_phase_b_table(combined):
     with rows: prefill-unpatched, prefill-presized, decode-unpatched,
     decode-presized (for each of the 3 Phase B contexts).
     """
-    by_key = {(r["cache_type"], r["context"], r["phase"], r["presize"]): r for r in combined}
+    by_key = {
+        (r["cache_type"], r["context"], r["phase"], r["presize"]): r for r in combined
+    }
 
     def row(cache_type, context, phase, presize):
         return by_key.get((cache_type, context, phase, presize))
@@ -252,7 +291,11 @@ def print_phase_b_table(combined):
             q8_r = row("quantized", context, phase, presize)
             fp16_gb = fp16_r["peak_gb"] if fp16_r else None
             q8_gb = q8_r["peak_gb"] if q8_r else None
-            inversion = (q8_gb - fp16_gb) if (fp16_gb is not None and q8_gb is not None) else None
+            inversion = (
+                (q8_gb - fp16_gb)
+                if (fp16_gb is not None and q8_gb is not None)
+                else None
+            )
             resize_events = q8_r["resize_events"] if q8_r else None
             print(
                 f"{label:<20}  {fmt_gb(fp16_gb):>9}  {fmt_gb(q8_gb):>9}  "
@@ -295,8 +338,18 @@ def main():
     )
     parser.add_argument(
         "--model",
-        default="mlx-community/Llama-3.2-3B-Instruct-4bit",
+        default=DEFAULT_MODEL,
         help="Model id/path passed through to worker.py.",
+    )
+    parser.add_argument(
+        "--run-dir",
+        type=Path,
+        default=HERE,
+        help=(
+            "Directory containing this run's raw/ receipts and merged result files. "
+            "Use a separate run directory when benchmarking another model or "
+            "environment. Default: the repository root."
+        ),
     )
     parser.add_argument(
         "--cache-type",
@@ -308,7 +361,7 @@ def main():
     parser.add_argument(
         "--context",
         nargs="+",
-        type=int,
+        type=positive_int,
         default=CONTEXTS,
         help="Restrict the sweep to a subset of context lengths. Ignored with --phase-b.",
     )
@@ -336,6 +389,11 @@ def main():
     )
     args = parser.parse_args()
 
+    run_dir = args.run_dir.expanduser().resolve()
+    raw_dir = run_dir / "raw"
+    combined_out = run_dir / "results_phaseA.json"
+    phase_b_out = run_dir / "results_phaseB.json"
+
     if args.phase_b:
         cells = phase_b_cells()
     else:
@@ -348,7 +406,7 @@ def main():
 
     sweep_name = "Phase B (presize discriminator)" if args.phase_b else "Phase A"
     print(
-        f"[driver] {sweep_name}: {len(cells)} cell(s) in sweep, output dir: {RAW_DIR}",
+        f"[driver] {sweep_name}: {len(cells)} cell(s) in sweep, output dir: {raw_dir}",
         flush=True,
     )
 
@@ -356,14 +414,26 @@ def main():
     n_run = 0
     n_failed = 0
     for cache_type, context, phase, presize in cells:
-        out_path = cell_path(cache_type, context, phase, presize=presize)
-        if is_valid_result(out_path):
+        out_path = cell_path(raw_dir, cache_type, context, phase, presize=presize)
+        expected = expected_cell(cache_type, context, phase, presize, args.model)
+        validation_error = receipt_validation_error(out_path, expected)
+        if validation_error is None:
             print(
                 f"[driver] SKIP  cache={cache_type:<9} ctx={context:<5} phase={phase:<7} "
                 f"presize={str(presize):<5} (already have {out_path.name})",
                 flush=True,
             )
             n_skipped += 1
+            continue
+
+        if out_path.exists():
+            print(
+                f"[driver] FAIL  cache={cache_type:<9} ctx={context:<5} phase={phase:<7} "
+                f"presize={str(presize):<5} -- refusing to overwrite mismatched "
+                f"receipt {out_path}: {validation_error}",
+                flush=True,
+            )
+            n_failed += 1
             continue
 
         if args.dry_run:
@@ -374,7 +444,14 @@ def main():
             )
             continue
 
-        ok = run_cell(cache_type, context, phase, args.model, presize=presize)
+        ok = run_cell(
+            raw_dir,
+            cache_type,
+            context,
+            phase,
+            args.model,
+            presize=presize,
+        )
         n_run += 1
         if not ok:
             n_failed += 1
@@ -389,26 +466,31 @@ def main():
         flush=True,
     )
 
+    if n_failed:
+        print(
+            "[driver] refusing to rewrite merged results while any cell failed "
+            "or conflicted; valid raw receipts were left intact.",
+            flush=True,
+        )
+        sys.exit(1)
+
     if args.phase_b:
-        combined = merge_phase_b_results()
+        combined = merge_phase_b_results(raw_dir, phase_b_out, args.model)
         print(
             f"[driver] merged {len(combined)}/{len(cells)} Phase B cell result(s) "
-            f"-> {PHASEB_OUT}",
+            f"-> {phase_b_out}",
             flush=True,
         )
         print_phase_b_table(combined)
     else:
-        combined = merge_results()
+        combined = merge_results(raw_dir, combined_out, args.model)
         total_possible = len(CACHE_TYPES) * len(CONTEXTS) * len(PHASES)
         print(
             f"[driver] merged {len(combined)}/{total_possible} total cell result(s) "
-            f"(full sweep) -> {COMBINED_OUT}",
+            f"(full sweep) -> {combined_out}",
             flush=True,
         )
         print_table(combined)
-
-    if n_failed:
-        sys.exit(1)
 
 
 if __name__ == "__main__":

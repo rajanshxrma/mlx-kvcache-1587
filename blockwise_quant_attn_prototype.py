@@ -54,7 +54,7 @@ Handles:
 """
 
 import math
-from typing import Optional, Tuple
+from typing import Tuple
 
 import mlx.core as mx
 from mlx.utils import tree_map
@@ -81,8 +81,15 @@ def quantized_scaled_dot_product_attention_blockwise(
     over the key/context dimension with online (running) softmax instead
     of materializing the full (..., L, context) scores matrix at once.
     """
+    if kv_block_size <= 0:
+        raise ValueError(f"kv_block_size must be positive, got {kv_block_size}")
+
     B, n_q_heads, L, D = queries.shape
     n_kv_heads = q_keys[0].shape[-3]
+    if n_kv_heads <= 0 or n_q_heads % n_kv_heads != 0:
+        raise ValueError(
+            f"query heads ({n_q_heads}) must be divisible by KV heads ({n_kv_heads})"
+        )
     n_repeats = n_q_heads // n_kv_heads
 
     # Non-mutating (the original does `queries *= scale` in place, which
@@ -97,8 +104,8 @@ def quantized_scaled_dot_product_attention_blockwise(
         q_values = tree_map(lambda x: mx.expand_dims(x, axis=-3), q_values)
 
     kL = q_keys[0].shape[-2]  # full key/context length (axis unaffected by
-                              # the expand_dims above -- it inserts a new
-                              # axis *before* axis -2, so context stays -2)
+    # the expand_dims above -- it inserts a new
+    # axis *before* axis -2, so context stays -2)
 
     is_causal_str = isinstance(mask, str)
     mask_arr = None
@@ -126,21 +133,18 @@ def quantized_scaled_dot_product_attention_blockwise(
         block_scores = mx.quantized_matmul(
             queries, *keys_blk, transpose=True, group_size=group_size, bits=bits
         )
+        masked_value = mx.array(mx.finfo(block_scores.dtype).min, dtype=mx.float32)
         block_scores = block_scores.astype(mx.float32)
 
         if is_causal_str:
             q_indices = mx.arange(kL - L, kL)
             k_indices = mx.arange(blk_start, blk_end)
             causal_blk = q_indices[:, None] >= k_indices[None]
-            block_scores = mx.where(
-                causal_blk, block_scores, mx.array(-mx.inf, dtype=mx.float32)
-            )
+            block_scores = mx.where(causal_blk, block_scores, masked_value)
         elif mask_arr is not None:
             mblk = mask_arr[..., :, blk_start:blk_end]
             if mask_arr.dtype == mx.bool_:
-                block_scores = mx.where(
-                    mblk, block_scores, mx.array(-mx.inf, dtype=mx.float32)
-                )
+                block_scores = mx.where(mblk, block_scores, masked_value)
             else:
                 block_scores = block_scores + mblk.astype(mx.float32)
 
@@ -164,8 +168,11 @@ def quantized_scaled_dot_product_attention_blockwise(
 
         l = l * correction + mx.sum(p, axis=-1, keepdims=True)
         block_out = mx.quantized_matmul(
-            p.astype(queries.dtype), *values_blk,
-            transpose=False, group_size=group_size, bits=bits,
+            p.astype(queries.dtype),
+            *values_blk,
+            transpose=False,
+            group_size=group_size,
+            bits=bits,
         )
         acc = acc * correction + block_out.astype(mx.float32)
         m = new_m
@@ -197,6 +204,7 @@ def quantized_scaled_dot_product_attention_blockwise(
 # Correctness check
 # ---------------------------------------------------------------------------
 
+
 def _make_quantized_kv(key, B, n_kv_heads, ctx_len, head_dim, group_size, bits):
     k1, k2 = mx.random.split(key)
     keys = mx.random.normal((B, n_kv_heads, ctx_len, head_dim), key=k1)
@@ -207,14 +215,25 @@ def _make_quantized_kv(key, B, n_kv_heads, ctx_len, head_dim, group_size, bits):
 
 
 def run_correctness_check(
-    B=1, n_q_heads=8, n_kv_heads=8, context=64, L=32, head_dim=64,
-    group_size=64, bits=8, kv_block_size=16, seed=0, mask_kind="causal",
+    B=1,
+    n_q_heads=8,
+    n_kv_heads=8,
+    context=64,
+    L=32,
+    head_dim=64,
+    group_size=64,
+    bits=8,
+    kv_block_size=16,
+    seed=0,
+    mask_kind="causal",
 ):
     """
     Compares quantized_scaled_dot_product_attention_blockwise's output
     against the EXISTING (reference) mlx_lm_base.quantized_scaled_dot_product_attention
     on identical randomly generated quantized K/V and query inputs, for a
-    given mask_kind in {"causal", "bool_array", "additive_array", "none"}.
+    given mask_kind in {
+        "causal", "bool_array", "all_false_bool", "additive_array", "none"
+    }.
 
     Returns (max_abs_diff, max_rel_diff, passed: bool).
     """
@@ -236,6 +255,8 @@ def run_correctness_check(
         q_indices = mx.arange(context - L, context)
         k_indices = mx.arange(context)
         mask = (q_indices[:, None] >= k_indices[None]).astype(mx.bool_)
+    elif mask_kind == "all_false_bool":
+        mask = mx.zeros((L, context), dtype=mx.bool_)
     elif mask_kind == "additive_array":
         q_indices = mx.arange(context - L, context)
         k_indices = mx.arange(context)
@@ -245,12 +266,23 @@ def run_correctness_check(
         raise ValueError(mask_kind)
 
     out_ref = mlx_lm_base.quantized_scaled_dot_product_attention(
-        queries_ref * 1.0, q_keys, q_values, scale=scale, mask=mask,
-        group_size=group_size, bits=bits,
+        queries_ref * 1.0,
+        q_keys,
+        q_values,
+        scale=scale,
+        mask=mask,
+        group_size=group_size,
+        bits=bits,
     )
     out_blockwise = quantized_scaled_dot_product_attention_blockwise(
-        queries_ref * 1.0, q_keys, q_values, scale=scale, mask=mask,
-        group_size=group_size, bits=bits, kv_block_size=kv_block_size,
+        queries_ref * 1.0,
+        q_keys,
+        q_values,
+        scale=scale,
+        mask=mask,
+        group_size=group_size,
+        bits=bits,
+        kv_block_size=kv_block_size,
     )
     mx.eval(out_ref, out_blockwise)
 
@@ -265,14 +297,20 @@ def run_correctness_check(
 
 def main():
     print("=== correctness check: blockwise vs reference quantized attention ===")
-    print(f"{'mask_kind':<16} {'n_repeats':>10} {'max_abs':>12} {'max_rel':>12} {'pass':>6}")
+    print(
+        f"{'mask_kind':<16} {'n_repeats':>10} {'max_abs':>12} {'max_rel':>12} {'pass':>6}"
+    )
     print("-" * 60)
     all_passed = True
     for mask_kind in ["causal", "none", "bool_array", "additive_array"]:
         for n_q_heads, n_kv_heads in [(8, 8), (24, 8)]:  # (no-repeat, GQA n_repeats=3)
             max_abs, max_rel, passed = run_correctness_check(
-                context=64, L=32, n_q_heads=n_q_heads, n_kv_heads=n_kv_heads,
-                kv_block_size=16, mask_kind=mask_kind,
+                context=64,
+                L=32,
+                n_q_heads=n_q_heads,
+                n_kv_heads=n_kv_heads,
+                kv_block_size=16,
+                mask_kind=mask_kind,
             )
             n_repeats = n_q_heads // n_kv_heads
             print(
