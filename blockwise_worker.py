@@ -25,12 +25,12 @@ Usage:
 """
 
 import argparse
-import json
-import math
 import sys
 import time
 import traceback
 from pathlib import Path
+
+from harness_utils import positive_int, write_json_atomic
 
 MODEL_ID = "mlx-community/Llama-3.2-3B-Instruct-4bit"
 FILLER_TEXT = "The quick brown fox jumps over the lazy dog. "
@@ -76,18 +76,20 @@ def run_prefill(model, prompt_ids, prompt_cache, prefill_step_size=PREFILL_STEP_
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--context", required=True, type=int)
+    parser.add_argument("--context", required=True, type=positive_int)
     parser.add_argument("--out", required=True, type=str)
     parser.add_argument(
-        "--blockwise", action="store_true",
+        "--blockwise",
+        action="store_true",
         help="Monkeypatch mlx_lm.models.base.quantized_scaled_dot_product_attention "
-             "to the blockwise prototype for this run. Omit for the unpatched baseline.",
+        "to the blockwise prototype for this run. Omit for the unpatched baseline.",
     )
-    parser.add_argument("--kv-block-size", type=int, default=512)
+    parser.add_argument("--kv-block-size", type=positive_int, default=512)
     parser.add_argument(
-        "--force-eval-per-block", action="store_true",
+        "--force-eval-per-block",
+        action="store_true",
         help="Diagnostic: force mx.eval() after each kv-block instead of "
-             "letting MLX's lazy graph accumulate across the whole context.",
+        "letting MLX's lazy graph accumulate across the whole context.",
     )
     parser.add_argument("--model", default=MODEL_ID)
     args = parser.parse_args()
@@ -96,8 +98,8 @@ def main():
         import mlx.core as mx
         import mlx_lm
         from mlx_lm import load as mlx_load
-        from mlx_lm.models.cache import make_prompt_cache
         from mlx_lm.models import base as mlx_lm_base
+        from mlx_lm.models.cache import make_prompt_cache
 
         patched = False
         if args.blockwise:
@@ -107,8 +109,13 @@ def main():
 
             def _patched(queries, q_keys, q_values, scale, mask, group_size=64, bits=8):
                 return quantized_scaled_dot_product_attention_blockwise(
-                    queries, q_keys, q_values, scale=scale, mask=mask,
-                    group_size=group_size, bits=bits,
+                    queries,
+                    q_keys,
+                    q_values,
+                    scale=scale,
+                    mask=mask,
+                    group_size=group_size,
+                    bits=bits,
                     kv_block_size=args.kv_block_size,
                     force_eval_per_block=args.force_eval_per_block,
                 )
@@ -142,7 +149,9 @@ def main():
             "phase": "prefill",
             "blockwise": patched,
             "kv_block_size": args.kv_block_size if patched else None,
-            "force_eval_per_block": bool(args.force_eval_per_block) if patched else None,
+            "force_eval_per_block": (
+                bool(args.force_eval_per_block) if patched else None
+            ),
             "peak_bytes": peak_bytes,
             "peak_gb": peak_bytes / 1e9,
             "elapsed_seconds": elapsed,
@@ -159,10 +168,7 @@ def main():
         }
 
         out_path = Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(out_path, "w") as f:
-            json.dump(result, f, indent=2)
-            f.write("\n")
+        write_json_atomic(out_path, result)
 
         print(
             f"[blockwise_worker] OK context={args.context} blockwise={patched} "

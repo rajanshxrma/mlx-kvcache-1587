@@ -33,12 +33,17 @@ Usage:
 """
 
 import argparse
-import json
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+from harness_utils import (
+    load_valid_receipt,
+    receipt_validation_error,
+    write_json_atomic,
+)
 
 HERE = Path(__file__).resolve().parent
 RAW_DIR = HERE / "raw"
@@ -57,15 +62,20 @@ def cell_path(cache_type: str, context: int, chunk: int) -> Path:
     return RAW_DIR / f"chunksweep_{cache_type}_ctx{context}_chunk{chunk}_prefill.json"
 
 
-def is_valid_result(path: Path) -> bool:
-    if not path.exists():
-        return False
-    try:
-        with open(path) as f:
-            data = json.load(f)
-    except (json.JSONDecodeError, OSError):
-        return False
-    return isinstance(data, dict) and "peak_gb" in data and data["peak_gb"] is not None
+def expected_cell(cache_type: str, context: int, chunk: int) -> dict:
+    return {
+        "cache_type": cache_type,
+        "context": context,
+        "phase": "prefill",
+        "model": MODEL,
+        "prefill_step_size": chunk,
+        "prompt_token_count": context,
+        "presize": False,
+        "kv_group_size": 64 if cache_type == "quantized" else None,
+        "kv_bits": 8 if cache_type == "quantized" else None,
+        "decode_steps": None,
+        "issue": "ml-explore/mlx-lm#1587",
+    }
 
 
 def run_cell(cache_type: str, context: int, chunk: int) -> bool:
@@ -73,13 +83,20 @@ def run_cell(cache_type: str, context: int, chunk: int) -> bool:
     RAW_DIR.mkdir(parents=True, exist_ok=True)
 
     cmd = [
-        VENV_PYTHON, str(WORKER),
-        "--cache-type", cache_type,
-        "--context", str(context),
-        "--phase", "prefill",
-        "--prefill-step-size", str(chunk),
-        "--out", str(out_path),
-        "--model", MODEL,
+        VENV_PYTHON,
+        str(WORKER),
+        "--cache-type",
+        cache_type,
+        "--context",
+        str(context),
+        "--phase",
+        "prefill",
+        "--prefill-step-size",
+        str(chunk),
+        "--out",
+        str(out_path),
+        "--model",
+        MODEL,
     ]
 
     t0 = time.time()
@@ -89,18 +106,26 @@ def run_cell(cache_type: str, context: int, chunk: int) -> bool:
     label = f"cache={cache_type:<9} ctx={context:<5} chunk={chunk:<5}"
 
     if proc.returncode != 0:
-        print(f"[chunksweep] FAIL  {label} ({elapsed:.1f}s) -- exit {proc.returncode}", flush=True)
+        print(
+            f"[chunksweep] FAIL  {label} ({elapsed:.1f}s) -- exit {proc.returncode}",
+            flush=True,
+        )
         if proc.stderr:
             for line in proc.stderr.strip().splitlines():
                 print(f"             stderr: {line}", flush=True)
         return False
 
-    if not is_valid_result(out_path):
-        print(f"[chunksweep] FAIL  {label} ({elapsed:.1f}s) -- no valid output JSON", flush=True)
+    expected = expected_cell(cache_type, context, chunk)
+    validation_error = receipt_validation_error(out_path, expected)
+    if validation_error is not None:
+        print(
+            f"[chunksweep] FAIL  {label} ({elapsed:.1f}s) -- no valid output JSON",
+            flush=True,
+        )
+        print(f"             receipt: {validation_error}", flush=True)
         return False
 
-    with open(out_path) as f:
-        data = json.load(f)
+    data = load_valid_receipt(out_path, expected)
     print(
         f"[chunksweep] PASS  {label} peak_gb={data['peak_gb']:.4f} ({elapsed:.1f}s)",
         flush=True,
@@ -120,11 +145,28 @@ def main():
     n_failed = 0
     for cache_type, context, chunk in cells:
         out_path = cell_path(cache_type, context, chunk)
-        if is_valid_result(out_path):
-            print(f"[chunksweep] SKIP  cache={cache_type:<9} ctx={context:<5} chunk={chunk:<5} (cached)", flush=True)
+        expected = expected_cell(cache_type, context, chunk)
+        validation_error = receipt_validation_error(out_path, expected)
+        if validation_error is None:
+            print(
+                f"[chunksweep] SKIP  cache={cache_type:<9} ctx={context:<5} chunk={chunk:<5} (cached)",
+                flush=True,
+            )
+            continue
+        if out_path.exists():
+            print(
+                f"[chunksweep] FAIL  cache={cache_type:<9} ctx={context:<5} "
+                f"chunk={chunk:<5} -- refusing to overwrite mismatched receipt "
+                f"{out_path}: {validation_error}",
+                flush=True,
+            )
+            n_failed += 1
             continue
         if args.dry_run:
-            print(f"[chunksweep] WOULD-RUN cache={cache_type:<9} ctx={context:<5} chunk={chunk:<5}", flush=True)
+            print(
+                f"[chunksweep] WOULD-RUN cache={cache_type:<9} ctx={context:<5} chunk={chunk:<5}",
+                flush=True,
+            )
             continue
         ok = run_cell(cache_type, context, chunk)
         if not ok:
@@ -133,15 +175,22 @@ def main():
     if args.dry_run:
         return
 
+    if n_failed:
+        print(
+            "\n[chunksweep] refusing to rewrite merged results while any cell "
+            "failed or conflicted; valid raw receipts were left intact.",
+            flush=True,
+        )
+        sys.exit(1)
+
     combined = []
     for cache_type, context, chunk in cells:
         path = cell_path(cache_type, context, chunk)
-        if is_valid_result(path):
-            with open(path) as f:
-                combined.append(json.load(f))
-    with open(OUT, "w") as f:
-        json.dump(combined, f, indent=2)
-        f.write("\n")
+        expected = expected_cell(cache_type, context, chunk)
+        data = load_valid_receipt(path, expected)
+        if data is not None:
+            combined.append(data)
+    write_json_atomic(OUT, combined)
 
     print(f"\n[chunksweep] merged {len(combined)}/{len(cells)} -> {OUT}", flush=True)
 
@@ -159,9 +208,6 @@ def main():
                 continue
             ratio = f"{v / base:.3f}" if base else "n/a"
             print(f"{ct:<10}  {chunk:>6}  {v:>9.4f}  {ratio:>14}")
-
-    if n_failed:
-        sys.exit(1)
 
 
 if __name__ == "__main__":

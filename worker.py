@@ -121,12 +121,13 @@ phase.
 """
 
 import argparse
-import json
 import math
 import sys
 import time
 import traceback
 from pathlib import Path
+
+from harness_utils import positive_int, write_json_atomic
 
 MODEL_ID = "mlx-community/Llama-3.2-3B-Instruct-4bit"
 FILLER_TEXT = "The quick brown fox jumps over the lazy dog. "
@@ -152,9 +153,9 @@ def build_prompt_tokens(tokenizer, target_length: int):
         text += FILLER_TEXT
         ids = tokenizer.encode(text, add_special_tokens=True)
     ids = ids[:target_length]
-    assert len(ids) == target_length, (
-        f"failed to build exact-length prompt: got {len(ids)}, wanted {target_length}"
-    )
+    assert (
+        len(ids) == target_length
+    ), f"failed to build exact-length prompt: got {len(ids)}, wanted {target_length}"
     return ids
 
 
@@ -180,12 +181,13 @@ def build_cache(model, cache_type: str, presize: bool = False, context: int = No
         # at offset 0" -- convert each layer's still-empty KVCache to a
         # QuantizedKVCache before any tokens are processed.
         quant_cache = [
-            c.to_quantized(group_size=KV_GROUP_SIZE, bits=KV_BITS)
-            for c in prompt_cache
+            c.to_quantized(group_size=KV_GROUP_SIZE, bits=KV_BITS) for c in prompt_cache
         ]
         if presize:
             if context is None:
-                raise ValueError("--presize requires --context to compute the step size")
+                raise ValueError(
+                    "--presize requires --context to compute the step size"
+                )
             step = compute_presize_step(context)
             for c in quant_cache:
                 c.step = step
@@ -309,10 +311,8 @@ def main():
     parser = argparse.ArgumentParser(
         description="Run one memory-benchmark cell for mlx-lm issue #1587."
     )
-    parser.add_argument(
-        "--cache-type", required=True, choices=["fp16", "quantized"]
-    )
-    parser.add_argument("--context", required=True, type=int)
+    parser.add_argument("--cache-type", required=True, choices=["fp16", "quantized"])
+    parser.add_argument("--context", required=True, type=positive_int)
     parser.add_argument("--phase", required=True, choices=["prefill", "decode"])
     parser.add_argument("--out", required=True, type=str)
     parser.add_argument(
@@ -330,7 +330,7 @@ def main():
     )
     parser.add_argument(
         "--prefill-step-size",
-        type=int,
+        type=positive_int,
         default=PREFILL_STEP_SIZE,
         help=(
             "Chunk size for the prefill loop (default matches generate_step()'s "
@@ -345,7 +345,6 @@ def main():
     try:
         import mlx.core as mx
         import mlx_lm
-
         from mlx_lm import load as mlx_load
 
         t0 = time.time()
@@ -372,7 +371,9 @@ def main():
             mx.reset_peak_memory()
             t0 = time.time()
             run_prefill(
-                model, prompt_ids, prompt_cache,
+                model,
+                prompt_ids,
+                prompt_cache,
                 prefill_step_size=args.prefill_step_size,
             )
             elapsed = time.time() - t0
@@ -384,7 +385,9 @@ def main():
             # the cache -- resize events during this unmeasured region are
             # not what the decode-phase row is about.
             last_token = run_prefill(
-                model, prompt_ids, prompt_cache,
+                model,
+                prompt_ids,
+                prompt_cache,
                 prefill_step_size=args.prefill_step_size,
             )
             if track_resize:
@@ -443,14 +446,9 @@ def main():
         }
 
         out_path = Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(out_path, "w") as f:
-            json.dump(result, f, indent=2)
-            f.write("\n")
+        write_json_atomic(out_path, result)
 
-        presize_note = (
-            f" presize_step={presize_step}" if result["presize"] else ""
-        )
+        presize_note = f" presize_step={presize_step}" if result["presize"] else ""
         resize_note = (
             f" resize_events={resize_events}" if resize_events is not None else ""
         )
